@@ -14,7 +14,11 @@ from ..old.alignment._rigid import (
 from ..matching._joint_rigid import (
     _scan_features,
     _rotation_scan,
-    _ot_refine
+    _rotation_scan_3d,
+    _ot_refine,
+    _angle_deg,
+    _label_agreement,
+    _expression_agreement
 )
 from ..old.alignment._non_rigid import (
     _match,
@@ -199,6 +203,14 @@ def rigid_joint(
     spatial_key: str = "spatial_manta",
     expression_key: str | None = None,
     progress: bool = True,
+    roll_step: float = 30.0,
+    voxel_size: float = 12.0,
+    max_shift: Optional[float] = None,
+    n_refine: int = 3,
+    label_key: str | None = None,
+    label_ignore: Tuple[str, ...] = (),
+    agreement_radius: float = 15.0,
+    device="auto",
 ):
     """Rigid alignment of `source` onto `target` that optimises correspondences and transform jointly
     (alternative to `rigid`, which matches voxels by expression first and filters the matches with RANSAC).
@@ -211,9 +223,22 @@ def rigid_joint(
        `sigmas`. `rho` sets how strongly every point must be matched (smaller = more partial overlap allowed),
        `epsilon` the entropic blur of the coupling, `max_points` the subsample size per set.
 
-    `init` = (R, t, s) skips the scan and starts the refinement there (required for 3D).
-    `scan['peak_ratio']` measures how ambiguous the pose is: the best score more than 30 deg away from the chosen
-    angle relative to the chosen one (near 1 = ambiguous; restrict `angles` if a prior on the rotation exists).
+    3D (e.g. two specimens reconstructed in 3D): the rotation scan is over candidate rotations that put the source's
+    longest principal axis on the target's (both directions), each turned about that axis in `roll_step` deg steps;
+    every candidate and translation (within `max_shift`, default unlimited) is scored by the FFT cross-correlation
+    of blurred 3D expression images (voxel `voxel_size`). The best `n_refine` candidates are refined by OT and the one
+    with the highest agreement is kept: same label of the nearest target cell within `agreement_radius` (both
+    directions; `label_key` = obs column in both sets, labels in `label_ignore` skipped) or, without labels, the
+    mean expression cosine of the nearest cells. `scan['candidates']` lists all candidates (scan score, and for the
+    refined ones the agreement and the angle to the chosen pose).
+
+    `init` = (R, t, s) skips the scan and starts the refinement there.
+    `device`: 'auto' (default) = torch on the GPU when one is available, else numpy on the CPU; None = numpy;
+    'cuda' / any torch device = torch there. The OT couplings and the 3D scan run on that device (same algorithm,
+    float32; the Kabsch fits stay in float64 numpy).
+    `scan['peak_ratio']` measures how ambiguous the pose is. 2D: the best scan score more than 30 deg away from the
+    chosen angle relative to the chosen one; 3D: the best agreement of a refined candidate that ended more than 20 deg
+    away from the chosen pose relative to the chosen one (near 1 = ambiguous).
     The result is stored like `rigid`: `source.uns['rigid_alignment']` with R, t, s (x -> s R x + t), aligned_pts,
     history (one entry per sigma), method='joint' and the scan (angles, scores); `source.obsm['rigid']`.
     """
@@ -236,26 +261,54 @@ def rigid_joint(
     if progress:
         bar, _ = _get_progress(steps=2 + (len(sigmas) if refine else 0), desc="Joint Rigid Alignment")
 
-    scan = None
-    if init is None:
-        if d != 2:
-            raise ValueError("rigid_joint: the rotation scan needs 2D coordinates; pass init=(R, t, s) for 3D")
-        fs, ft = _scan_features(src_expr, tgt_expr, n_scan_features, seed=seed)
-        scan = _rotation_scan(src_pts, fs, tgt_pts, ft, angles, pixel_size=scan_pixel_size, sigma=scan_sigma)
-        R, t, s = scan["R"], scan["t"], scan["s"]
-    else:
-        R, t, s = np.asarray(init[0], float), np.asarray(init[1], float), float(init[2])
-    _update_progress(progress=bar, message="Rotation scan" if scan is not None else "Init")
-
-    history: List[Dict[str, Any]] = []
-    if refine:
+    def _refine(R, t, s, bar_):
+        if not refine:
+            return R, t, s, []
         ref = _ot_refine(
             src_pts, src_expr, tgt_pts, tgt_expr, R, t, s,
             sigmas=sigmas, alpha=alpha, epsilon=epsilon, rho=rho, n_inner=n_inner,
             n_sinkhorn_iters=n_sinkhorn_iters, max_points=max_points, allow_scaling=allow_scaling,
-            generator=generator, progress=bar
+            generator=generator, progress=bar_, device=device
         )
-        R, t, s, history = ref["R"], ref["t"], ref["s"], ref["history"]
+        return ref["R"], ref["t"], ref["s"], ref["history"]
+
+    scan = None
+    history: List[Dict[str, Any]] = []
+    if init is None and d == 3:
+        fs, ft = _scan_features(src_expr, tgt_expr, n_scan_features, seed=seed)
+        cands = _rotation_scan_3d(src_pts, fs, tgt_pts, ft, roll_step=roll_step, voxel_size=voxel_size,
+                                  max_shift=max_shift, device=device)
+        _update_progress(progress=bar, message="Rotation scan")
+        src_lab = None if label_key is None else np.asarray(source.obs[label_key]).astype(str)
+        tgt_lab = None if label_key is None else np.asarray(target.obs[label_key]).astype(str)
+        for c in cands[:max(1, n_refine)]:
+            c["R_ref"], c["t_ref"], c["s_ref"], c["history"] = _refine(c["R"], c["t"], 1.0, None)
+            P = _apply_transform(src_pts, c["R_ref"], c["t_ref"], c["s_ref"])
+            if src_lab is not None:
+                c["agreement"] = 0.5 * (_label_agreement(P, src_lab, tgt_pts, tgt_lab, agreement_radius, label_ignore)
+                                        + _label_agreement(tgt_pts, tgt_lab, P, src_lab, agreement_radius, label_ignore))
+            else:
+                c["agreement"] = _expression_agreement(P, src_expr, tgt_pts, tgt_expr, agreement_radius)
+        refined = cands[:max(1, n_refine)]
+        best = max(refined, key=lambda c: (np.nan_to_num(c["agreement"], nan=-1.0), c["scan_score"]))
+        for c in refined:
+            c["angle_to_best_deg"] = _angle_deg(c["R_ref"] @ best["R_ref"].T)
+        R, t, s, history = best["R_ref"], best["t_ref"], best["s_ref"], best["history"]
+        other = [c["agreement"] for c in refined if c["angle_to_best_deg"] > 20 and np.isfinite(c["agreement"])]
+        scan = {"R": best["R"], "t": best["t"], "dim": 3,
+                "candidates": [{k: v for k, v in c.items() if k not in ("R", "t", "R_ref", "t_ref", "history")}
+                               for c in cands],
+                "scores": np.array([c["scan_score"] for c in cands]),
+                "agreement": float(best["agreement"]),
+                "peak_ratio": float(max(other) / best["agreement"]) if other and best["agreement"] > 0 else np.nan}
+    elif init is None:
+        fs, ft = _scan_features(src_expr, tgt_expr, n_scan_features, seed=seed)
+        scan = _rotation_scan(src_pts, fs, tgt_pts, ft, angles, pixel_size=scan_pixel_size, sigma=scan_sigma)
+        _update_progress(progress=bar, message="Rotation scan")
+        R, t, s, history = _refine(scan["R"], scan["t"], scan["s"], bar)
+    else:
+        _update_progress(progress=bar, message="Init")
+        R, t, s, history = _refine(np.asarray(init[0], float), np.asarray(init[1], float), float(init[2]), bar)
 
     aligned_pts = _apply_transform(src_pts, R, t, s)
     source.obsm["rigid"] = aligned_pts
@@ -268,7 +321,7 @@ def rigid_joint(
         "s": s,
         "aligned_pts": aligned_pts,
         "history": history,
-        "scan": None if scan is None else {
+        "scan": None if scan is None else scan if scan.get("dim") == 3 else {
             "R": scan["R"], "t": scan["t"], "angle": scan["angle"],
             "angles": scan["angles"], "scores": scan["scores"], "peak_ratio": scan["peak_ratio"]
         },

@@ -135,6 +135,138 @@ def _rotation_scan(
             "peak_ratio": peak_ratio}
 
 
+def _principal_axes(X: np.ndarray) -> np.ndarray:
+    """Columns = principal axes of the centred points (longest first), right-handed."""
+    B = np.linalg.svd(X - X.mean(axis=0), full_matrices=False)[2].T
+    if np.linalg.det(B) < 0:
+        B[:, 2] *= -1
+    return B
+
+
+def _rotation_about_x(deg: float) -> np.ndarray:
+    a = np.deg2rad(deg)
+    return np.array([[1.0, 0.0, 0.0], [0.0, np.cos(a), -np.sin(a)], [0.0, np.sin(a), np.cos(a)]])
+
+
+def _rotation_candidates_3d(source_pts: np.ndarray, target_pts: np.ndarray, roll_step: float = 30.0) -> list:
+    """Proper 3D rotations that put the source's longest principal axis on the target's (both directions), each
+    turned about that axis in `roll_step` steps: 2 x 360 / roll_step candidates."""
+    Bs, Bt = _principal_axes(source_pts), _principal_axes(target_pts)
+    out = []
+    for flip in (False, True):
+        F = np.diag([-1.0, -1.0, 1.0]) if flip else np.eye(3)
+        for roll in np.arange(0.0, 360.0, roll_step):
+            out.append({"axis_flip": flip, "roll_deg": float(roll), "R": Bt @ _rotation_about_x(roll) @ F @ Bs.T})
+    return out
+
+
+def _raster_3d(pts, feats, n, voxel, sigma_vox):
+    """Sum per-point features (+ an occupancy channel) into a (C + 1, n, n, n) image centred on 0, then blur."""
+    G = np.c_[feats, np.ones(len(feats), np.float32)]
+    ijk = np.floor(pts / voxel + n / 2).astype(np.int64)
+    ok = ((ijk >= 0) & (ijk < n)).all(axis=1)
+    flat = (ijk[ok, 0] * n + ijk[ok, 1]) * n + ijk[ok, 2]
+    img = np.stack([np.bincount(flat, weights=G[ok, c], minlength=n ** 3) for c in range(G.shape[1])])
+    return ndimage.gaussian_filter(img.reshape(-1, n, n, n).astype(np.float32), (0, sigma_vox, sigma_vox, sigma_vox))
+
+
+def _raster_3d_torch(pts, feats, n, voxel, sigma_vox, device):
+    """`_raster_3d` with torch on `device`: scatter-add, then a separable Gaussian blur (truncated at 4 sigma)."""
+    import torch
+    import torch.nn.functional as F
+    G = torch.as_tensor(np.c_[feats, np.ones(len(feats))], dtype=torch.float32, device=device)
+    ijk = torch.as_tensor(np.floor(np.asarray(pts) / voxel + n / 2).astype(np.int64), device=device)
+    ok = ((ijk >= 0) & (ijk < n)).all(dim=1)
+    flat = (ijk[ok, 0] * n + ijk[ok, 1]) * n + ijk[ok, 2]
+    C = G.shape[1]
+    img = torch.zeros((C, n ** 3), dtype=torch.float32, device=device)
+    img.index_add_(1, flat, G[ok].T.contiguous())
+    img = img.reshape(1, C, n, n, n)
+    r = int(4 * sigma_vox + 0.5)
+    x = torch.arange(-r, r + 1, dtype=torch.float32, device=device)
+    k = torch.exp(-0.5 * (x / sigma_vox) ** 2)
+    k = k / k.sum()
+    for shape, pad in (((r * 2 + 1, 1, 1), (0, 0, 0, 0, r, r)), ((1, r * 2 + 1, 1), (0, 0, r, r, 0, 0)),
+                       ((1, 1, r * 2 + 1), (r, r, 0, 0, 0, 0))):
+        w = k.reshape(1, 1, *shape).repeat(C, 1, 1, 1, 1)
+        img = F.conv3d(F.pad(img, pad, mode="reflect"), w, groups=C)
+    return img[0]
+
+
+def _rotation_scan_3d(
+    source_pts: np.ndarray,
+    source_feats: np.ndarray,
+    target_pts: np.ndarray,
+    target_feats: np.ndarray,
+    roll_step: float = 30.0,
+    voxel_size: float = 12.0,
+    sigma_vox: float = 1.0,
+    max_shift: Optional[float] = None,
+    device=None
+) -> list:
+    """Global 3D rigid search over `_rotation_candidates_3d`. For every candidate rotation (about the source
+    centroid) all translations are scored at once by the normalised FFT cross-correlation of blurred 3D feature
+    images (voxel `voxel_size`; shifts limited to `max_shift`, default unlimited). Returns the candidates sorted by
+    score, each with R, t (x -> R x + t) and `scan_score`. device: None = numpy, else torch on that device."""
+    src, tgt = np.asarray(source_pts, float), np.asarray(target_pts, float)
+    cs, ct = src.mean(axis=0), tgt.mean(axis=0)
+    radius = max(np.linalg.norm(src - cs, axis=1).max(), np.linalg.norm(tgt - ct, axis=1).max())
+    span = 2 * radius + (2 * max_shift if max_shift is not None else 2 * radius) + 6 * sigma_vox * voxel_size
+    n = int(2 ** np.ceil(np.log2(span / voxel_size)))
+
+    shifts = ((np.indices((n, n, n)).reshape(3, -1).T + n // 2) % n - n // 2) * voxel_size
+    allowed = (np.linalg.norm(shifts, axis=1) <= max_shift) if max_shift is not None else np.ones(len(shifts), bool)
+    cands = _rotation_candidates_3d(src, tgt, roll_step)
+    dev = _torch_device(device)
+
+    if dev is None:
+        T = _raster_3d(tgt - ct, target_feats, n, voxel_size, sigma_vox)
+        T_norm = np.sqrt((T ** 2).sum())
+        T_fft = np.fft.rfftn(T, axes=(1, 2, 3))
+        scores = []
+        for cand in cands:
+            S = _raster_3d((src - cs) @ cand["R"].T, source_feats, n, voxel_size, sigma_vox)
+            cc = np.fft.irfftn((np.conj(np.fft.rfftn(S, axes=(1, 2, 3))) * T_fft).sum(axis=0), s=(n, n, n)).ravel()
+            scores.append(np.where(allowed, cc, -np.inf) / (np.sqrt((S ** 2).sum()) * T_norm + 1e-12))
+    else:
+        import torch
+        T = _raster_3d_torch(tgt - ct, target_feats, n, voxel_size, sigma_vox, dev)
+        T_norm = torch.sqrt((T ** 2).sum())
+        T_fft = torch.fft.rfftn(T, dim=(1, 2, 3))
+        allowed_t = torch.as_tensor(allowed, device=dev)
+        scores = []
+        for cand in cands:
+            S = _raster_3d_torch((src - cs) @ cand["R"].T, source_feats, n, voxel_size, sigma_vox, dev)
+            cc = torch.fft.irfftn((torch.conj(torch.fft.rfftn(S, dim=(1, 2, 3))) * T_fft).sum(dim=0),
+                                  s=(n, n, n)).reshape(-1)
+            cc = torch.where(allowed_t, cc, torch.tensor(-float("inf"), device=dev))
+            scores.append((cc / (torch.sqrt((S ** 2).sum()) * T_norm + 1e-12)).cpu().numpy())
+
+    out = []
+    for cand, cc in zip(cands, scores):
+        k = int(np.argmax(cc))
+        out.append({**cand, "t": ct + shifts[k] - cand["R"] @ cs, "scan_score": float(cc[k])})
+    out.sort(key=lambda c: -c["scan_score"])
+    return out
+
+
+def _label_agreement(P, p_lab, Q, q_lab, radius: float, ignore=()) -> float:
+    """Fraction of points P whose nearest point in Q (within `radius`) has the same label."""
+    from scipy.spatial import cKDTree
+    keep = ~np.isin(p_lab, list(ignore))
+    if not keep.any():
+        return float("nan")
+    d, i = cKDTree(Q).query(P[keep])
+    return float(np.mean((d < radius) & (q_lab[i] == p_lab[keep])))
+
+
+def _expression_agreement(P, p_expr, Q, q_expr, radius: float) -> float:
+    """Mean expression cosine between each point of P and its nearest point in Q (0 beyond `radius`)."""
+    from scipy.spatial import cKDTree
+    d, i = cKDTree(Q).query(P)
+    return float(np.mean(np.where(d < radius, (_unit(p_expr) * _unit(q_expr[i])).sum(axis=1), 0.0)))
+
+
 def _lse(M: np.ndarray, axis: int) -> np.ndarray:
     m = M.max(axis=axis, keepdims=True)
     return (m + np.log(np.exp(M - m).sum(axis=axis, keepdims=True))).squeeze(axis)
@@ -169,6 +301,28 @@ def _dense_unbalanced_sinkhorn(
     return P, (f, g)
 
 
+def _torch_device(device):
+    """None -> None (numpy on the CPU); 'auto' -> 'cuda' when a GPU is available, else None; otherwise as given."""
+    if device is None:
+        return None
+    import torch
+    if device == "auto":
+        return "cuda" if torch.cuda.is_available() else None
+    return device
+
+
+def _sinkhorn_torch(C, epsilon, rho, n_iters, potentials, la, lb):
+    """`_dense_unbalanced_sinkhorn` on a torch tensor C = cost / epsilon (float32, on any device)."""
+    import torch
+    f, g = (torch.zeros(C.shape[0], device=C.device), torch.zeros(C.shape[1], device=C.device)) \
+        if potentials is None else potentials
+    k = rho / (rho + epsilon)
+    for _ in range(n_iters):
+        f = -k * epsilon * torch.logsumexp(g[None] / epsilon - C + lb, dim=1)
+        g = -k * epsilon * torch.logsumexp(f[:, None] / epsilon - C + la, dim=0)
+    return torch.exp(f[:, None] / epsilon + g[None] / epsilon - C + la + lb), (f, g)
+
+
 def _ot_refine(
     source_pts: np.ndarray,
     source_expr: np.ndarray,
@@ -186,11 +340,14 @@ def _ot_refine(
     max_points: int = 1500,
     allow_scaling: bool = False,
     generator: Optional[np.random.Generator] = None,
-    progress=None
+    progress=None,
+    device=None
 ) -> dict:
     """Alternate (1) the coupling P = unbalanced OT with cost |T(x_i) - y_j|^2 / sigma^2 + alpha (1 - cos(e_i, e_j))
     and (2) the weighted Kabsch fit of T on all pairs (i, j) with weight P_ij, for sigma in `sigmas` (coarse to fine).
-    Up to `max_points` points per set are used (random subset; the dense coupling is max_points^2)."""
+    Up to `max_points` points per set are used (random subset; the dense coupling is max_points^2).
+    device: None = numpy; a torch device ('cuda', 'auto') computes the couplings with torch there (the Kabsch fit
+    stays in float64 numpy)."""
     generator = np.random.default_rng() if generator is None else generator
     src, tgt = np.asarray(source_pts, float), np.asarray(target_pts, float)
     i_s = generator.choice(len(src), min(len(src), max_points), replace=False)
@@ -200,26 +357,45 @@ def _ot_refine(
     cos = _unit(np.asarray(source_expr, float)[i_s]) @ _unit(np.asarray(target_expr, float)[i_t]).T
     cost_expr = alpha * (1.0 - cos)
 
+    dev = _torch_device(device)
+    if dev is not None:
+        import torch
+        Y_t = torch.as_tensor(Y, dtype=torch.float32, device=dev)
+        ce_t = torch.as_tensor(cost_expr, dtype=torch.float32, device=dev)
+        cos_t = torch.as_tensor(cos, dtype=torch.float32, device=dev)
+        la, lb = -float(np.log(len(X))), -float(np.log(len(Y)))
+
     potentials, history = None, []
     for sigma in sigmas:
         for _ in range(n_inner):
             TX = _apply_transform(X, R, t, s)
-            cost = ((TX[:, None] - Y[None]) ** 2).sum(axis=-1) / sigma ** 2 + cost_expr
-            P, potentials = _dense_unbalanced_sinkhorn(cost, epsilon, rho, n_sinkhorn_iters, potentials)
+            if dev is None:
+                cost = ((TX[:, None] - Y[None]) ** 2).sum(axis=-1) / sigma ** 2 + cost_expr
+                P, potentials = _dense_unbalanced_sinkhorn(cost, epsilon, rho, n_sinkhorn_iters, potentials)
+                w = P.sum(axis=1).astype(float)
+                Y_bar = (P @ Y) / (w[:, None] + 1e-30)
+            else:
+                TX_t = torch.as_tensor(TX, dtype=torch.float32, device=dev)
+                C = (torch.cdist(TX_t, Y_t) ** 2 / sigma ** 2 + ce_t) / epsilon
+                P_t, potentials = _sinkhorn_torch(C, epsilon, rho, n_sinkhorn_iters, potentials, la, lb)
+                w_t = P_t.sum(dim=1)
+                w = w_t.double().cpu().numpy()
+                Y_bar = ((P_t @ Y_t) / (w_t[:, None] + 1e-30)).double().cpu().numpy()
 
             # for a rigid fit, all (i, j, P_ij) pairs are equivalent to each source point paired with its
             # P-weighted mean partner, weighted by its transported mass
-            w = P.sum(axis=1).astype(float)
-            Y_bar = (P @ Y) / (w[:, None] + 1e-30)
             R, t, s = _kabsch_umeyama(X, Y_bar, weights=w + 1e-12, allow_scaling=allow_scaling)
 
-        mass = float(P.sum())
+        if dev is None:
+            mass, coupled_cos = float(P.sum()), float((P * cos).sum())
+        else:
+            mass, coupled_cos = float(P_t.sum()), float((P_t * cos_t).sum())
         history.append({
             "sigma": float(sigma),
             "rotation_deg": _angle_deg(R),
             "transported_mass": mass,
             "median_residual": float(np.median(np.linalg.norm(Y_bar - _apply_transform(X, R, t, s), axis=1))),
-            "mean_cosine_sim": float((P * cos).sum() / max(mass, 1e-30)),
+            "mean_cosine_sim": coupled_cos / max(mass, 1e-30),
         })
         if progress is not None:
             progress(f"OT sigma {sigma:g}")

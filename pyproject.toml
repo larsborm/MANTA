@@ -3,13 +3,41 @@ name = "MANTA"
 version = "2.0.0"
 description = "Modular Analysis from N-dimensional Transcriptome Alignment"
 readme = "README.md"
-requires-python = ">=3.13"
+requires-python = ">=3.11"
 
 authors = [
   { name = "Matthias Kovacic", email = "matthias.kovacic@gmail.com" }
+]
+
+# the single source of MANTA's Python dependencies (manta.yml installs MANTA from here)
+dependencies = [
+    "numpy>=2.2",
+    "scipy>=1.16",
+    "pandas>=2.3",
+    "anndata>=0.12",
+    "scikit-learn>=1.8",
+    "matplotlib>=3.10",
+    "tqdm>=4.67",
+    "umap-learn>=0.5",
+    "torch>=2.8",
+    "torch_geometric>=2.8",
+]
+
+[project.optional-dependencies]
+# GPU preprocessing of the legacy pipeline (manta.old preprocessing: CONCORD integration on cuML / RAPIDS).
+# cuML, CuPy and rapids-singlecell come from the rapidsai / conda-forge channels (see manta.yml), not from PyPI.
+rapids = [
+    "concord-sc>=1.0",
 ]
 
 [dependency-groups]
 dev = [
     "ruff>=0.14.14",
 ]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]

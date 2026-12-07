@@ -203,6 +203,41 @@ common to all sections (barycentric partners at the tissue edge lie slightly inw
 - `Reconstruction`: `stacks` (`chain`, `rigid`, `ends`, `warp`), `final`, `pairs`, `end_log`, `sections()`, `xyz()`.
   `SectionStack.save(path)` / `load_transforms(path)` store the rigid poses; `WarpedStack.save(path)` also the warp.
 
+## Aligning reconstructed specimens to each other (`align_series`)
+
+After each specimen is reconstructed in its own frame, `manta.reconstruction.align_series` places a series of them
+(e.g. a time course, or replicates) in one common frame:
+
+```python
+placed, table = manta.reconstruction.align_series(specimens, order, anchor, anchor_transform=(R0, t0),
+                                                  spatial_key="spatial_3d", expression_key="X_shared",
+                                                  label_key="cell_type", max_shift=60)
+# placed[name] = (R, t): x -> R x + t into the anchor's (common) frame
+```
+
+`specimens` maps names to AnnData objects with 3D coordinates and an expression representation that is comparable
+between specimens (e.g. an integrated embedding). Going outward from the `anchor` along `order`, every specimen is
+aligned onto its already placed neighbour, so each alignment is between the most similar specimens; `reference_of`
+overrides the partner of a specimen. `anchor_transform` puts the anchor into a chosen frame (default identity).
+
+Each pair is `manta.align.rigid_joint` in 3D (proper rotations only, no scaling unless `allow_scaling`):
+
+1. **Rotation candidates.** The longest principal axes of the two specimens are matched in both directions and the
+   source is turned about that axis in `roll_step` steps (30 deg: 24 candidates). For specimens with one clearly
+   longest axis this covers all relevant orientations.
+2. **3D scan.** For every candidate, both specimens are rasterised into blurred 3D images (voxel `voxel_size`,
+   default 12; the expression reduced to 10 shared axes plus an occupancy channel), and all translations (within
+   `max_shift` of the centroid overlay) are scored at once by the normalised FFT cross-correlation.
+3. **Refinement.** The best `n_refine` candidates (default 3) are refined with the optimal-transport refinement of
+   `rigid_joint` (position + expression cost, sigma annealing).
+4. **Choice.** The refined candidate with the highest agreement is kept: the fraction of points whose nearest point
+   in the other specimen (within `agreement_radius`) has the same label (`label_key`, both directions, labels in
+   `label_ignore` skipped) or, without labels, the mean expression cosine of the nearest points.
+
+`table` reports per specimen the partner (`onto`), the agreement of the chosen pose and the best agreement of a
+candidate that ended more than 20 deg away (`alternative_agreement`); the closer the two, the less certain the
+orientation (`scan['peak_ratio']` of `rigid_joint`).
+
 ## Assumptions and limits
 
 - Section order and z are correct; no section is mirrored; sections may be missing (the pair across the gap
@@ -225,4 +260,5 @@ common to all sections (barycentric partners at the tissue edge lie slightly inw
 | `_ends.py` | `end_zone`, `predict_and_place`, `place_end_sections` (step 4) |
 | `_warp.py` | `Grid`, `WarpedStack`, `refine_warp` (step 5) |
 | `_pipeline.py` | `reconstruct`, `Reconstruction` |
-| `../matching/_joint_rigid.py` | rotation scan, unbalanced Sinkhorn, OT refinement used by `rigid_joint` and here |
+| `_series.py` | `align_series` (specimens to each other) |
+| `../matching/_joint_rigid.py` | 2D and 3D rotation scans, unbalanced Sinkhorn, OT refinement, agreement scores; used by `rigid_joint` and here |

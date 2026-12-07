@@ -66,3 +66,33 @@ API: `reconstruct`, `Reconstruction` (stacks of every stage, `final`, `end_log`,
 `SectionStack` / `Similarity` (per-section poses, `xy`, `xyz`, `table`, `save` / `load_transforms`), and the steps
 `chain`, `fit_pair`, `refine_rigid`, `end_zone`, `predict_and_place`, `place_end_sections`, `refine_warp`,
 `WarpedStack`. `manta/__init__.py` imports the subpackage.
+
+### 3. 3D rotation scan in `rigid_joint`, alignment of specimen series (`align_series`), GPU, dependencies
+
+- `manta.align.rigid_joint` now also aligns two 3D point sets without a start pose (`init`). Rotation candidates:
+  the longest principal axes of both sets matched in both directions, the source turned about that axis in
+  `roll_step` steps; every candidate and translation (within `max_shift`) scored by the normalised FFT
+  cross-correlation of blurred 3D expression images (`voxel_size`); the best `n_refine` candidates refined by the
+  OT refinement and the one with the highest agreement kept (same label of the nearest point within
+  `agreement_radius` with `label_key` / `label_ignore`, otherwise the mean expression cosine of the nearest points).
+  `uns['rigid_alignment']['scan']` lists all candidates; `peak_ratio` = agreement of the best clearly different
+  pose (> 20 deg) / chosen. The 2D path is unchanged. (`matching/_joint_rigid.py`: `_principal_axes`,
+  `_rotation_candidates_3d`, `_raster_3d`, `_rotation_scan_3d`, `_label_agreement`, `_expression_agreement`.)
+- `manta.reconstruction.align_series(specimens, order, anchor, ...)`: places a series of 3D specimens (e.g. a time
+  course) in one frame by aligning every specimen onto its neighbour in the series on the anchor's side, then
+  composing the pair transforms outward from the anchor (`src/manta/reconstruction/_series.py`). The pairs are
+  independent (computed in the two specimens' own frames), so `n_jobs > 1` runs them in parallel processes
+  (`threads_per_job` BLAS threads each; CPU workers are forked, GPU workers spawned). Documented in
+  `docs/development/3D_reconstruction.md`.
+- GPU: `rigid_joint(device='auto')` (new default) runs the unbalanced Sinkhorn couplings of the OT refinement and the
+  3D rotation scan with torch on the GPU when one is available, else with numpy on the CPU (`device=None` forces
+  numpy, any torch device can be given). Same algorithm in float32; the Kabsch fits stay in float64 numpy.
+  (`matching/_joint_rigid.py`: `_torch_device`, `_sinkhorn_torch`, `_raster_3d_torch`, `device` argument of
+  `_ot_refine` and `_rotation_scan_3d`.) One 3D pair of ~15,000-cell specimens: 73 s on the CPU, 1.5 s on the GPU,
+  identical pose.
+- Dependencies unified: `pyproject.toml` is the single list of MANTA's Python dependencies (numpy, scipy, pandas,
+  anndata, scikit-learn, matplotlib, tqdm, umap-learn, torch, torch_geometric; optional extra `rapids` = concord-sc),
+  with a setuptools build section so `pip install -e .` works; `requires-python` >= 3.11. `manta.yml` (previously an
+  explicit conda lock list without the pip packages, so torch / anndata were missing) is now a conda environment
+  file: Python 3.12, the optional RAPIDS GPU stack from conda (cuml, cupy, rapids-singlecell) and MANTA installed
+  from `pyproject.toml` (`pip install -e .[rapids]`).
