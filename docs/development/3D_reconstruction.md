@@ -238,6 +238,63 @@ Each pair is `manta.align.rigid_joint` in 3D (proper rotations only, no scaling 
 candidate that ended more than 20 deg away (`alternative_agreement`); the closer the two, the less certain the
 orientation (`scan['peak_ratio']` of `rigid_joint`).
 
+## Shape prior (`learn_shape_prior`)
+
+> Status: prototype. Tested on synthetic specimens and one dataset (Drosophila embryos); needs more work and
+> validation (see `CHANGELOG.md`).
+
+When the specimens have the same outer shape in reality (e.g. embryos inside a rigid egg shell), differences between
+their reconstructions are technical: section compression, stacking shear, missing end sections. The shape prior
+learns the common shape from the specimens and maps every specimen onto it, keeping the relative depth below the
+surface (so the internal layering is preserved).
+
+```python
+prior = manta.reconstruction.learn_shape_prior(points, frame="given", mirror_axis=2,
+                                               axis_names=("AP", "DV", "LR"), unit="um",
+                                               plot_path="shape_prior.png")   # plot shown by default, saved here
+xyz = prior.map(points["sample_1"], name="sample_1")          # a specimen the prior was learned from
+xyz = prior.map(molecules, fit_points=cells_of_new_specimen)   # a new specimen (checked against the prior)
+prior.table, prior.stability                                   # per-specimen fit, stability verdict
+prior.save("shape_prior.npz"); prior = manta.reconstruction.ShapePrior.load("shape_prior.npz")
+
+# or directly after aligning a series: learns the prior from the aligned specimens
+placed, table, prior = manta.reconstruction.align_series(..., shape_prior=dict(plot_path="shape_prior.png"))
+```
+
+`points` maps names to (n, 3) arrays in one common frame with the same orientation (any unit). The prior frame is
+`frame="pca"` (common principal axes, longest first), `"given"` (axis 0 is the long axis) or a (3, 3) array.
+
+**Surface of one specimen** (`ShellFit`). Along the long axis: centre and half-length from the 1-99 % quantiles. Across
+it: a centre line per slab and one half-extent per axis. In these scaled coordinates the surface radius along each of
+600 directions is the 97th percentile of the radius of the points within 14 deg, smoothed on the sphere (22 deg,
+weighted by point counts, so directions without points are filled from their neighbourhood); a finer pass per slab x
+5 deg angle removes boxy cross-section corners. `to_ball` maps points into the unit ball (surface = unit sphere).
+
+**Prior.** The median of all specimens' physical surfaces along the 600 directions (plus their mirror images across
+`mirror_axis`), smoothed (12 deg). A specimen is mapped by `x -> |b| P(b / |b|)`, with `b` its unit-ball coordinates
+and `P` the prior surface.
+
+**Checks** (`ShapePriorWarning`; nothing is dropped):
+- *Does a specimen fit?* Its surface is compared with the prior after removing its size and per-axis stretch (an
+  anisotropic compression, which the map corrects). It does not fit when the remaining shape difference (90th
+  percentile over directions of the relative radius difference) exceeds `shape_tol` (0.10), when it is stretched
+  more than `max_stretch` (1.5x) along an axis, or when more than `max_holes` (20 %) of its directions had too few
+  points. New specimens are checked the same way when they are mapped.
+- *Do the specimens share one shape?* Not when more than `max_misfit_fraction` (25 %) of them do not fit, or when
+  two specimens typically (median over all pairs) differ by more than `pair_tol` (default sqrt(2) x `shape_tol`,
+  since two noisy surfaces differ ~sqrt(2) x as much as one from the median). This catches a mixture of shapes, whose
+  median lies between them.
+- *Is the prior stable?* It is learned again from `n_boot` (200) bootstrap resamples of the specimens and with each
+  specimen left out; stable when there are at least `min_specimens` (5) and the 95th percentile of the bootstrap
+  spread of the prior radius and the largest leave-one-out change are below `stability_tol` (5 %).
+
+The plot (`ShapePrior.plot`) shows the outlines of the prior, the specimens and bootstrap priors in the three planes
+of the prior frame, and per specimen the shape difference (red: does not fit) and size.
+
+Limits: the surface must be star-shaped around the centre line (convex-ish bodies; not for strongly curved or
+branched shapes); the specimens must already be aligned and oriented the same way; the map changes the interior only
+radially (no correspondence of internal structures).
+
 ## Assumptions and limits
 
 - Section order and z are correct; no section is mirrored; sections may be missing (the pair across the gap
@@ -261,4 +318,5 @@ orientation (`scan['peak_ratio']` of `rigid_joint`).
 | `_warp.py` | `Grid`, `WarpedStack`, `refine_warp` (step 5) |
 | `_pipeline.py` | `reconstruct`, `Reconstruction` |
 | `_series.py` | `align_series` (specimens to each other) |
+| `_shape.py` | `ShellFit`, `ShapePrior`, `learn_shape_prior`, `ShapePriorWarning` (shape prior) |
 | `../matching/_joint_rigid.py` | 2D and 3D rotation scans, unbalanced Sinkhorn, OT refinement, agreement scores; used by `rigid_joint` and here |

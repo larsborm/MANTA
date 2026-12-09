@@ -2,6 +2,14 @@
 
 ## Branch `3D_reconstruction_lars`
 
+All changes on this branch relative to `main` (upstream PolyRocketMatt/MANTA), newest last. Each entry says what
+changed, why, and how mature it is. **Everything here still needs validation** beyond the data it was developed on
+(Drosophila embryo time course, serial sections): only the shape prior has tests (`tests/`), and the defaults
+were tuned on that dataset.
+
+Maturity levels used below: *prototype* (works on the development data, API may change), *used* (in use for a full
+dataset, checked there), *validated* (checked on independent data / benchmarks) - nothing is *validated* yet.
+
 ### 1. Joint rigid alignment: rotation scan + optimal-transport refinement (replaces voxel matching + RANSAC)
 
 New aligner `manta.align.rigid_joint(source, target, ...)`, an alternative to `manta.align.rigid` for 2D sections.
@@ -33,6 +41,10 @@ are often too few matches and MANTA silently returns the identity.
 - `manta.plot.rigid_joint_history(adata)` (`src/manta/plotting/_history.py`, exported in `src/manta/plot.py`): the
   scan score per angle and the refinement per sigma; `manta.plot.rigid_history` dispatches to it for
   `method='joint'` results.
+
+**Maturity: used.** Aligns every section pair of the 27 embryo reconstructions. On the development sample it matched
+`manta.align.rigid` on the middle sections and fixed a pair where `rigid` was 60 deg off. Not benchmarked against
+`rigid` on other tissues or platforms; `peak_ratio` as an ambiguity measure is not calibrated.
 
 ### 2. 3D reconstruction from serial sections (`manta.reconstruction`)
 
@@ -67,6 +79,12 @@ API: `reconstruct`, `Reconstruction` (stacks of every stage, `final`, `end_log`,
 `chain`, `fit_pair`, `refine_rigid`, `end_zone`, `predict_and_place`, `place_end_sections`, `refine_warp`,
 `WarpedStack`. `manta/__init__.py` imports the subpackage.
 
+**Maturity: used.** Reconstructs all 27 embryos of the development dataset. Evaluated there with held-out genes
+(cross-section prediction; better than both earlier reconstructions in 27 / 27 embryos) and, for the end sections,
+with a synthetic re-slicing benchmark (clean stacks: end-section error about 29 -> 12 um). Known weak points: end
+sections next to damaged or partial sections can still be misplaced, damaged interior sections are not detected,
+and all defaults (end zone 0.4, move rules, warp weights) were tuned on this one dataset.
+
 ### 3. 3D rotation scan in `rigid_joint`, alignment of specimen series (`align_series`), GPU, dependencies
 
 - `manta.align.rigid_joint` now also aligns two 3D point sets without a start pose (`init`). Rotation candidates:
@@ -96,3 +114,50 @@ API: `reconstruct`, `Reconstruction` (stacks of every stage, `final`, `end_log`,
   explicit conda lock list without the pip packages, so torch / anndata were missing) is now a conda environment
   file: Python 3.12, the optional RAPIDS GPU stack from conda (cuml, cupy, rapids-singlecell) and MANTA installed
   from `pyproject.toml` (`pip install -e .[rapids]`).
+
+**Maturity: prototype / used.** The 3D `rigid_joint` and `align_series` aligned the 27 embryos of a time course;
+chaining pair alignments accumulates errors along a long series, so that project now orients its specimens with a
+dataset-specific method and keeps `align_series` as an option. The GPU path gave the identical pose on the tested
+pair (73 s -> 1.5 s); it was not compared over many pairs. The unified environment (`pyproject.toml`, `manta.yml`)
+was used in one existing environment; a clean install from `manta.yml` was not tested.
+
+### 4. Shape prior: common outer shape learned from the specimens (`learn_shape_prior`)
+
+New module `src/manta/reconstruction/_shape.py`, exported from `manta.reconstruction`: `learn_shape_prior`,
+`ShapePrior`, `ShellFit`, `ShapePriorWarning`; option `shape_prior=` of `align_series`. Described in
+`docs/development/3D_reconstruction.md` (section "Shape prior").
+
+**Why.** Specimens that have the same outer shape in reality (e.g. embryos inside the egg shell) differ in their
+reconstructions only for technical reasons (section compression, stacking shear, missing end sections). A common
+shape learned from all specimens, with every specimen mapped onto it, removes these differences and makes the
+specimens directly comparable (e.g. for videos and for non-rigid alignment between specimens).
+
+**How it works.**
+- `ShellFit.fit(points)`: the outer surface of one specimen in the prior frame (axis 0 = long axis): centre line
+  per slab, one half-extent per axis, surface radius along 600 directions (97th percentile within 14 deg, smoothed
+  22 deg, holes filled from the neighbourhood), plus a finer per-slab x angle pass. `to_ball` maps points into the
+  unit ball (surface = unit sphere, relative depth kept). Direction statistics are computed in chunks (memory
+  O(points x directions in the cap)); at most `max_points` (200,000) points are used for the fit.
+- `learn_shape_prior(specimens, frame='pca'|'given'|array, mirror_axis=None, ...)`: the prior is the median of the
+  specimens' physical surfaces (and their mirror images across `mirror_axis`), smoothed 12 deg. `ShapePrior.map`
+  maps points of a specimen onto the prior (`x -> |b| P(b / |b|)`); `fit_points=` fits a new specimen's surface on
+  other points (e.g. its cells when mapping its RNA molecules). `save` / `load` (.npz with all fits).
+- Checks, each a `ShapePriorWarning` (nothing is dropped): a specimen does not fit when its shape differs from the
+  prior after removing size and per-axis stretch (90th percentile of the relative radius difference > `shape_tol`
+  0.10), when it is stretched more than `max_stretch` (1.5x) along an axis, or when more than `max_holes` (20 %) of
+  its directions lack points; new specimens are checked when mapped; the specimens do not share one shape when more
+  than 25 % do not fit or the median pairwise difference exceeds `pair_tol` (sqrt(2) x `shape_tol`); the prior is
+  not stable when there are fewer than 5 specimens or the bootstrap spread (p95 over directions, 200 resamples) or
+  the largest leave-one-out change of the prior radius exceeds `stability_tol` (5 %).
+- Plot (`ShapePrior.plot`): drawn by default (`plot=True`), saved when `plot_path` is given: outlines of the prior,
+  the specimens and bootstrap priors in three planes; shape difference and size per specimen; the verdicts.
+
+**Maturity: prototype - needs more work.** Ported from a prototype on the development dataset (25 embryos, 2-22 h:
+prior 451 x 187 x 183 um, bootstrap spread 3.9 %, leave-one-out 0.6 %, 19 / 25 embryos fit; the misfits are the
+partial early reconstructions and two later embryos at 11-13 %). Synthetic tests (ellipsoids with technical
+compression and missing ends, a pear-shaped specimen, a two-shape mixture, too few specimens, save / load,
+3 million points) give the expected warnings: `tests/test_shape_prior.py` (10 tests; `pytest`, or run it with
+`python`; pytest is not a declared dependency yet). Open points: the
+tolerances are first guesses (calibrate on more datasets); the surface must be star-shaped around the centre line
+(not for strongly curved or branched shapes); the map is radial only (it does not match internal structures);
+mapping speed is ~10 us per point on the CPU (no GPU path).

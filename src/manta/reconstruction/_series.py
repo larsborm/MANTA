@@ -52,7 +52,8 @@ def _worker_init(sys_path, stubs):
 
 def align_series(specimens: dict, order: list, anchor: str, anchor_transform=None, spatial_key: str = "spatial_3d",
                  expression_key: str | None = None, label_key: str | None = None, reference_of: dict | None = None,
-                 n_jobs: int = 1, threads_per_job: int = 2, verbose: bool = True, **joint_kw):
+                 n_jobs: int = 1, threads_per_job: int = 2, verbose: bool = True, shape_prior=False,
+                 **joint_kw):
     """Rigid transforms that place every specimen of a series in the frame of the anchor specimen.
 
     specimens: {name: AnnData} with 3D coordinates in obsm[spatial_key] (each specimen in its own frame), a shared
@@ -67,10 +68,14 @@ def align_series(specimens: dict, order: list, anchor: str, anchor_transform=Non
     anchor_transform: (R, t) of the anchor into the common frame (default identity).
     joint_kw: arguments of rigid_joint (e.g. roll_step, max_shift, n_refine, sigmas, max_points, label_ignore,
     device).
+    shape_prior: False (default), True or a dict of `learn_shape_prior` arguments: after the alignment, learn a
+    common outer shape from all aligned specimens (see `learn_shape_prior`: warns when the prior is not stable or
+    when specimens do not have its shape; plots it, plot_path= saves the plot). Map points with
+    prior.map(points, name).
 
     Returns ({name: (R, t)} with x -> R x + t into the common frame (R includes the scale if allow_scaling), table
     per specimen: the specimen it was aligned onto, the agreement of the chosen pose and the best agreement of a
-    clearly different pose)."""
+    clearly different pose); with shape_prior also the ShapePrior: (placed, table, prior)."""
     R0, t0 = (np.eye(3), np.zeros(3)) if anchor_transform is None else (np.asarray(anchor_transform[0], float),
                                                                          np.asarray(anchor_transform[1], float))
     a = order.index(anchor)
@@ -134,4 +139,11 @@ def align_series(specimens: dict, order: list, anchor: str, anchor_transform=Non
                      "scale": s})
         if verbose:
             print(f"{n} onto {onto[n]}: agreement {agr:.3f} (clearly different pose {ratio * agr:.3f})", flush=True)
-    return placed, pd.DataFrame(rows).set_index("specimen").loc[order]
+    table = pd.DataFrame(rows).set_index("specimen").loc[order]
+    if not shape_prior:
+        return placed, table
+    from ._shape import learn_shape_prior
+    aligned = {n: data(n)[0] @ placed[n][0].T + placed[n][1] for n in order}
+    kw = dict(shape_prior) if isinstance(shape_prior, dict) else {}
+    kw.setdefault("verbose", verbose)
+    return placed, table, learn_shape_prior(aligned, **kw)

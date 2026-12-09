@@ -15,6 +15,8 @@
 
 Tutorials on how to use MANTA can be found in `/notebooks`. 
 
+**Changes on this branch** (`3D_reconstruction_lars`): see [CHANGELOG.md](CHANGELOG.md) for every change and how mature it is. The 3D reconstruction, series alignment and shape prior are described in [docs/development/3D_reconstruction.md](docs/development/3D_reconstruction.md).
+
 <h3>Installation</h3>
 
 In order to use MANTA, make sure you have a valid CUDA installation (13 or higher, verify using `nvcc --version`). 
